@@ -1,0 +1,242 @@
+#include <LiquidCrystal.h>
+
+LiquidCrystal lcd(8, 9, 4, 5, 6, 7);
+
+// ---------------- Pins (same motor wiring as your latest code) ----------------
+const int EN_PIN = A4;           // ENA + ENB joined
+const int IN1 = 11, IN2 = 12;    // left motor  (IN1 = left fwd, IN2 = left back)
+const int IN3 = 3,  IN4 = 2;     // right motor (IN3 = right fwd, IN4 = right back)
+const int KEYS = A0;             // keypad buttons
+
+const int TRIG_PIN = 13;         // HC-SR04 TRIG -> real Arduino D13 (your shield label: D7)
+const int ECHO_PIN = A2;         // HC-SR04 ECHO -> A2
+
+// If one side drives the wrong way, flip that side here.
+const bool LEFT_REVERSED  = false;
+const bool RIGHT_REVERSED = true;     // right side wheels run backwards when told forward: flipped here
+
+// ---------------- Settings ----------------
+const int   NORMAL_PCT = 70;          // driving power when the way is clear
+const int   SLOW_PCT   = 40;          // driving power when an obstacle is getting close
+const float SLOW_CM    = 40.0;        // closer than this = slow down
+const float STOP_CM    = 20.0;        // this close (or closer) = stop
+const float CLEAR_CM   = 25.0;        // stopped car drives off again when the reading is at least this far
+
+const unsigned long PING_MS    = 60;       // measure every 60 ms
+const unsigned long TIMEOUT_US = 5800;     // no echo within this = nothing within about 100 cm
+const unsigned long PWM_PERIOD_US = 4000;  // software PWM (250 Hz) on the joined enable pin
+const unsigned long KICK_MS = 30;          // full power for this long when starting from standstill (breaks static friction)
+
+const unsigned long BOOT_IGNORE_MS = 500;  // ignore the keypad right after power-up
+const unsigned long BOOT_RELEASE_TIMEOUT_MS = 1500;
+
+// ---------------- State ----------------
+enum Btn { NONE, RIGHT, UP, DOWN, LEFT, SELECT };
+enum State { IDLE, RUN };
+State state = IDLE;
+
+bool moving = false;
+int  curPct = NORMAL_PCT;
+unsigned long kickUntil = 0;
+
+float obstacleCm = 999.0;           // last distance in front of the car (999 = nothing within range)
+bool  stopped = false;              // stopped because of an obstacle
+int   closeCount = 0, clearCount = 0;
+unsigned long lastPing = 0, lastLcd = 0, lastKey = 0;
+
+// ---------------- LCD (only rewrites characters that changed) ----------------
+char shadow[2][17] = {"                ", "                "};
+
+void lcdLine(int row, const char* text) {
+  bool ended = false;
+  for (int i = 0; i < 16; i++) {
+    if (text[i] == '\0') ended = true;
+    char c = ended ? ' ' : text[i];
+    if (shadow[row][i] != c) {
+      lcd.setCursor(i, row);
+      lcd.print(c);
+      shadow[row][i] = c;
+    }
+  }
+}
+
+// ---------------- Keypad ----------------
+Btn readBtn() {
+  int v = analogRead(KEYS);
+  if (v > 1000) return NONE;
+  if (v < 60)   return RIGHT;
+  if (v < 200)  return UP;
+  if (v < 400)  return DOWN;
+  if (v < 600)  return LEFT;
+  if (v < 800)  return SELECT;
+  return NONE;
+}
+
+Btn getPress() {
+  static Btn last = NONE;
+  if (millis() < BOOT_IGNORE_MS) return NONE;
+  Btn b = readBtn();
+  if (b != NONE && last == NONE) {
+    delay(30);
+    if (readBtn() == b) { last = b; return b; }
+  }
+  if (b == NONE) last = NONE;
+  return NONE;
+}
+
+void bootGuard() {                          // wait until the keypad reads "no button" so a false SELECT cannot start the car
+  unsigned long t0 = millis();
+  while (millis() - t0 < BOOT_RELEASE_TIMEOUT_MS) {
+    if (readBtn() == NONE) break;
+    delay(10);
+  }
+  unsigned long stable = millis();
+  while (millis() - stable < 100) {
+    if (readBtn() != NONE) stable = millis();
+    if (millis() - t0 > BOOT_RELEASE_TIMEOUT_MS) break;
+  }
+}
+
+// ---------------- Motors ----------------
+void setMotorPins(int l, int r) {           // +1 forward, -1 back, 0 stop (applies the per-side reverse flags)
+  int pl = LEFT_REVERSED  ? -l : l;
+  int pr = RIGHT_REVERSED ? -r : r;
+  digitalWrite(IN1, pl > 0); digitalWrite(IN2, pl < 0);
+  digitalWrite(IN3, pr > 0); digitalWrite(IN4, pr < 0);
+}
+
+void motorsOff() {
+  moving = false;
+  digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+  digitalWrite(EN_PIN, LOW);
+}
+
+void driveForward(int pct) {
+  if (!moving) kickUntil = millis() + KICK_MS;       // starting from standstill: brief full power
+  moving = true;
+  curPct = pct;
+  setMotorPins(1, 1);
+}
+
+void updatePWM() {                                    // call on every loop pass
+  if (!moving) { digitalWrite(EN_PIN, LOW); return; }
+  unsigned long phase = micros() % PWM_PERIOD_US;
+  int pct = (millis() < kickUntil) ? 100 : curPct;
+  digitalWrite(EN_PIN, phase < (PWM_PERIOD_US * pct / 100) ? HIGH : LOW);
+}
+
+// ---------------- Ultrasonic sensor ----------------
+// Returns the distance in cm, or 999 if nothing answered within about 100 cm.
+float pingCm() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);                       // 10 us pulse starts a measurement
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  unsigned long d = pulseIn(ECHO_PIN, HIGH, TIMEOUT_US);   // echo high time = there and back
+  if (d == 0) return 999.0;
+  return d * 0.034 / 2.0;                             // 0.034 cm per microsecond, divide by 2
+}
+
+void distText(char* out, size_t n, float d) {
+  if (d >= 999.0) snprintf(out, n, ">100 cm");
+  else snprintf(out, n, "%d cm", (int)d);
+}
+
+// ---------------- Setup ----------------
+void setup() {
+  pinMode(EN_PIN, OUTPUT); digitalWrite(EN_PIN, LOW);
+  pinMode(IN1, OUTPUT); digitalWrite(IN1, LOW);
+  pinMode(IN2, OUTPUT); digitalWrite(IN2, LOW);
+  pinMode(IN3, OUTPUT); digitalWrite(IN3, LOW);
+  pinMode(IN4, OUTPUT); digitalWrite(IN4, LOW);
+  pinMode(TRIG_PIN, OUTPUT); digitalWrite(TRIG_PIN, LOW);
+  pinMode(ECHO_PIN, INPUT);
+  motorsOff();
+
+  lcd.begin(16, 2);
+  lcd.clear();
+  lcdLine(0, "TASK 3 OBSTACLE");
+  lcdLine(1, "slow / stop");
+  delay(1200);
+  bootGuard();
+  state = IDLE;
+}
+
+// ---------------- Loop ----------------
+void loop() {
+
+  // ===== RUN: drive forward, slow down near an obstacle, stop when it is close =====
+  if (state == RUN) {
+    unsigned long now = millis();
+
+    if (now - lastKey >= 20) {                        // SELECT stops the car and goes back to idle
+      lastKey = now;
+      int k = analogRead(KEYS);
+      if (k >= 600 && k < 800) { motorsOff(); state = IDLE; lastLcd = 0; delay(300); return; }
+    }
+
+    if (now - lastPing >= PING_MS) {
+      lastPing = now;
+      obstacleCm = pingCm();
+      if (obstacleCm <= STOP_CM)        { if (closeCount < 5) closeCount++; clearCount = 0; }
+      else if (obstacleCm >= CLEAR_CM)  { if (clearCount < 5) clearCount++; closeCount = 0; }
+      else                              { closeCount = 0; clearCount = 0; }
+      if (!stopped && closeCount >= 2) stopped = true;      // two close readings in a row = a real obstacle
+      if (stopped && clearCount >= 2)  stopped = false;     // path clear again: drive on
+    }
+
+    const char* label;
+    int pctShown;
+    if (stopped) {
+      motorsOff();                                    // STOP and wait until the obstacle is removed
+      label = "STOP";
+      pctShown = 0;
+    } else if (obstacleCm <= SLOW_CM) {
+      driveForward(SLOW_PCT);                         // obstacle getting close: slow down
+      label = "SLOW";
+      pctShown = SLOW_PCT;
+    } else {
+      driveForward(NORMAL_PCT);                       // clear: normal speed
+      label = "GO";
+      pctShown = NORMAL_PCT;
+    }
+
+    updatePWM();
+
+    if (now - lastLcd > 200) {
+      lastLcd = now;
+      char a[17], d[10];
+      distText(d, sizeof(d), obstacleCm);
+      snprintf(a, sizeof(a), "%s %s", label, d);
+      lcdLine(0, a);
+      if (stopped) snprintf(a, sizeof(a), "Obstacle ahead!");
+      else         snprintf(a, sizeof(a), "Speed %d%%", pctShown);
+      lcdLine(1, a);
+    }
+    return;
+  }
+
+  // ===== IDLE: live distance, SELECT starts =====
+  motorsOff();
+  Btn b = getPress();
+  if (b == SELECT) {
+    obstacleCm = 999.0; stopped = false; closeCount = 0; clearCount = 0; lastPing = 0; lastLcd = 0;
+    lcdLine(0, "Starting...");
+    lcdLine(1, "");
+    delay(800);
+    state = RUN;
+    return;
+  }
+
+  if (millis() - lastLcd > 300) {
+    lastLcd = millis();
+    char a[17], d[10];
+    float dd = pingCm();
+    distText(d, sizeof(d), dd);
+    snprintf(a, sizeof(a), "Dist: %s", d);
+    lcdLine(0, a);
+    lcdLine(1, "SELECT = start");
+  }
+}
