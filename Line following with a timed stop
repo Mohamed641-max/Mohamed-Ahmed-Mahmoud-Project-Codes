@@ -1,0 +1,623 @@
+#include <LiquidCrystal.h>
+
+LiquidCrystal lcd(8, 9, 4, 5, 6, 7);
+
+// ---------------- Pins (your wiring) ----------------
+const int EN_PIN = A4;           // ENA + ENB joined
+const int IN1 = 11, IN2 = 12;    // left motor  (IN1 = left fwd on real D11 = shield label D5; IN2 = left back on real D12 = label D6)
+const int IN3 = 3,  IN4 = 2;     // right motor (scan result: real D3 = right forward, real D2 = right back)
+const int SENS_L = A3;           // left board, LM358 pin 7
+const int SENS_R = A1;           // right board, LM358 pin 7
+const int KEYS   = A0;           // keypad buttons
+const int ENC_PIN = 7;           // encoder D0 -> 1k resistor -> D7 (shared with LCD data line, see lcdLine)
+const int ENC2_PIN = 13;         // SECOND encoder D0 -> 1k resistor -> D13
+
+// ---------------- Tuning (line following, from your working code) ----------------
+const int  SPEED_PCT = 42;                  // straight / gentle arcs
+const int  TURN_PCT  = 55;                  // pivots, brake pulses, search (48 = original, 70 shook the car)
+const unsigned long KICK_MS = 25;           // full power for this long at the start of every spin (breaks static friction)
+const unsigned long PWM_PERIOD_US = 4000;   // software PWM (250 Hz)
+const unsigned long RACE_MS = 60000;
+
+// Detection: every sensor is turned into "darkness" 0.0 (white) .. 1.0 (black).
+const float ON_LVL   = 0.40;                // predicted darkness above this = black
+const float OFF_LVL  = 0.22;                // below this = white
+const float LEAD_MS  = 8.0;                 // look-ahead: reacts to where the edge is HEADING (0 = off)
+const unsigned long SLOPE_US = 3000;        // slope measured over this window
+
+// Steering
+const bool HARD_TURN = true;
+const float HARD_ERR = 0.70;                // one side this much darker than the other = pivot at once
+const unsigned long SOFT_MS = 40;           // otherwise escalate to a pivot after this long
+const unsigned long BRAKE_MS = 25;          // counter-spin pulse after a pivot (stops overshoot)
+const unsigned long CENTRED_MS = 25;        // both white this short = ignore flicker
+const unsigned long REV_MS = 40;            // reverse brake when we overrun the line
+const unsigned long SWEEP_MS = 250;         // search wiggle, first sweep (later ones are 2x)
+const unsigned long SEARCH_MS = 5000;       // no black line seen for this long = STOP and show END (time + distance)
+const bool STOP_WHEN_OFF_TRACK = true;      // true = stop when no black line for SEARCH_MS
+const unsigned long GAP_MS = 400;           // both sensors white this long = line is BETWEEN them: keep driving straight
+
+const int MIN_DIFF = 100;
+
+// ---------------- Task I ----------------
+// Follow the path for TASK_STOP_CM, stop for TASK_STOP_MS showing time + distance, then continue.
+const float TASK_STOP_CM = 210.0;           // group 21 = 210 cm
+const unsigned long TASK_STOP_MS = 2000;    // ODD group = 2 s, EVEN group = 3 s
+
+// ---------------- Black-line stop ----------------
+// Both sensors on black continuously for BOTH_BLACK_MS = the car stops and shows the final time + distance.
+const bool STOP_ON_BOTH_BLACK = true;       // true = both sensors on black for BOTH_BLACK_MS stops the car
+const unsigned long BOTH_BLACK_MS = 150;
+
+// ---------------- Distance ----------------
+const float CM_PER_SEC = 20.0;              // ESTIMATE used only if the encoder gives no pulses
+const int   ENC_SLOTS     = 20;             // slots (pulses per wheel turn) on your encoder disc
+const float WHEEL_DIAM_CM = 6.5;            // measure your wheel diameter
+const float CM_PER_PULSE  = 3.14159 * WHEEL_DIAM_CM / ENC_SLOTS;
+const unsigned long ENC_DEBOUNCE_US = 3000; // ignore pulses closer together than this (filters motor noise)
+
+// ---------------- Boot guard: ignore the keypad right after power-up ----------------
+const unsigned long BOOT_IGNORE_MS = 500;
+const unsigned long BOOT_RELEASE_TIMEOUT_MS = 1500;
+
+int wL = 0, bL = 1023, wR = 0, bR = 1023;   // white/black readings from calibration
+bool calibrated = false;
+
+enum Btn { NONE, RIGHT, UP, DOWN, LEFT, SELECT };
+enum State { IDLE, RUN, DONE };
+State state = IDLE;
+
+int curPct = SPEED_PCT;
+bool moving = false;
+float leftSpd = 0, rightSpd = 0;
+
+// ---------- ENCODER state (declared first: lcdLine needs it) ----------
+unsigned long encCount = 0;
+bool lastEncState = false;
+unsigned long lastEncUs = 0;
+
+// ---------- SECOND ENCODER state ----------
+unsigned long encCount2 = 0;
+bool lastEncState2 = false;
+unsigned long lastEncUs2 = 0;
+
+// ---------- flicker-free LCD ----------
+char shadow[2][17] = {"                ", "                "};
+
+void lcdLine(int row, const char* text) {
+  pinMode(ENC_PIN, OUTPUT);                       // D7 is the LCD data line: take it for the LCD...
+  bool ended = false;
+  for (int i = 0; i < 16; i++) {
+    if (text[i] == '\0') ended = true;
+    char c = ended ? ' ' : text[i];
+    if (shadow[row][i] != c) {
+      lcd.setCursor(i, row);
+      lcd.print(c);
+      shadow[row][i] = c;
+    }
+  }
+  pinMode(ENC_PIN, INPUT_PULLUP);                 // ...then hand it back to the encoder
+  delayMicroseconds(40);                          // let the pin settle to the real encoder level
+  lastEncState = digitalRead(ENC_PIN);            // avoid a fake pulse from the switch-over
+}
+
+// ---------- buttons ----------
+Btn readBtn() {
+  int v = analogRead(KEYS);
+  if (v > 1000) return NONE;
+  if (v < 60)   return RIGHT;
+  if (v < 200)  return UP;
+  if (v < 400)  return DOWN;
+  if (v < 600)  return LEFT;
+  if (v < 800)  return SELECT;
+  return NONE;
+}
+
+Btn getPress() {
+  static Btn last = NONE;
+  if (millis() < BOOT_IGNORE_MS) return NONE;     // boot guard
+  Btn b = readBtn();
+  if (b != NONE && last == NONE) {
+    delay(30);
+    if (readBtn() == b) { last = b; return b; }
+  }
+  if (b == NONE) last = NONE;
+  return NONE;
+}
+
+void waitSelect() {
+  while (true) { if (getPress() == SELECT) return; }
+}
+
+// ---------- ENCODERS (read in the loop: no interrupts needed) ----------
+void pollEncoder() {
+  bool s = digitalRead(ENC_PIN);
+  if (s && !lastEncState) {                         // rising edge = one slot
+    unsigned long t = micros();
+    if (t - lastEncUs > ENC_DEBOUNCE_US) { encCount++; lastEncUs = t; }
+  }
+  lastEncState = s;
+
+  bool s2 = digitalRead(ENC2_PIN);                  // second encoder, same way
+  if (s2 && !lastEncState2) {
+    unsigned long t2 = micros();
+    if (t2 - lastEncUs2 > ENC_DEBOUNCE_US) { encCount2++; lastEncUs2 = t2; }
+  }
+  lastEncState2 = s2;
+}
+
+unsigned long readEnc()  { return encCount; }
+unsigned long readEnc2() { return encCount2; }
+
+// ---------- motors ----------
+int dL = 0, dR = 0;                 // wanted direction of each side: +1 forward, -1 back, 0 stop
+unsigned long kickUntil = 0;
+
+void motorsOff() {
+  moving = false; leftSpd = 0; rightSpd = 0; dL = 0; dR = 0;
+  digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+  digitalWrite(EN_PIN, LOW);
+}
+
+void drive(int l, int r) {          // +1 forward, -1 back, 0 stop
+  digitalWrite(IN1, l > 0); digitalWrite(IN2, l < 0);
+  digitalWrite(IN3, r > 0); digitalWrite(IN4, r < 0);
+  dL = l; dR = r;
+  moving = (l != 0 || r != 0);
+  leftSpd  = l * (curPct / 100.0);
+  rightSpd = r * (curPct / 100.0);
+}
+
+void pivot(int dir, bool kick = true) {   // dir > 0 = spin right (left side fwd, right side back), dir < 0 = spin left
+  int wl = (dir > 0) ? 1 : -1;
+  bool wasSpin = (dL != 0 && dL == -dR);                                  // already spinning (either way)?
+  if (kick && !wasSpin) kickUntil = millis() + KICK_MS;                   // kick only when a spin STARTS, not on every left/right flip
+  drive(wl, -wl);
+}
+
+void arc(int dir) {                 // dir > 0 = curve right, dir < 0 = curve left
+  if (dir > 0) drive(1, 0); else drive(0, 1);
+}
+
+void updatePWM() {
+  if (!moving) { digitalWrite(EN_PIN, LOW); return; }
+  unsigned long phase = micros() % PWM_PERIOD_US;
+  int pct = (millis() < kickUntil) ? 100 : curPct;
+  digitalWrite(EN_PIN, phase < (PWM_PERIOD_US * pct / 100) ? HIGH : LOW);
+}
+
+void testMotor(bool left, bool rev = false) {
+  motorsOff();
+  unsigned long c0 = readEnc(), c02 = readEnc2();
+  if (left) { digitalWrite(IN1, !rev); digitalWrite(IN2, rev); }      // rev = true drives IN2 (left) instead of IN1
+  else      { digitalWrite(IN3, !rev); digitalWrite(IN4, rev); }      // rev = true drives IN4 (right) instead of IN3
+  digitalWrite(EN_PIN, HIGH);
+  unsigned long t0 = millis();
+  while (millis() - t0 < 1000) pollEncoder();         // keep counting pulses while the motor runs
+  motorsOff();
+  delay(200);
+  char buf[17];
+  snprintf(buf, sizeof(buf), "E1:%lu E2:%lu", readEnc() - c0, readEnc2() - c02);   // 0 = that encoder is not on this wheel / wiring problem
+  lcdLine(1, buf);
+  delay(1500);
+}
+
+// Spin test (LEFT / RIGHT in idle): one side forward, the other back, for 1 s, using the same code the race uses.
+void spinTest(int dir) {
+  lcdLine(0, dir > 0 ? "Spin RIGHT" : "Spin LEFT");
+  lcdLine(1, dir > 0 ? "L fwd  R back" : "L back  R fwd");
+  curPct = TURN_PCT;
+  unsigned long t0 = millis();
+  while (millis() - t0 < 1000) { pivot(dir); updatePWM(); pollEncoder(); }
+  motorsOff();
+  delay(300);
+}
+
+// Pin scan: raises each candidate Arduino pin ALONE for 1.5 s (EN on). The screen shows the REAL Arduino pin number,
+// so the labels printed on the shield do not matter. Write down which wheel moves and which way.
+void pinTest() {
+  const int pins[9] = {0, 1, 2, 3, 11, 12, 13, A2, A5};
+  const char* names[9] = {"Pin D0 HIGH", "Pin D1 HIGH", "Pin D2 HIGH", "Pin D3 HIGH", "Pin D11 HIGH",
+                          "Pin D12 HIGH", "Pin D13 HIGH", "Pin A2 HIGH", "Pin A5 HIGH"};
+  motorsOff();
+  for (int i = 0; i < 9; i++) {
+    if (pins[i] == ENC2_PIN) continue;              // A2 now carries the second encoder: never drive it
+    lcdLine(0, names[i]);
+    lcdLine(1, "watch the wheels");
+    delay(600);
+    pinMode(pins[i], OUTPUT);
+    digitalWrite(pins[i], HIGH);
+    digitalWrite(EN_PIN, HIGH);
+    unsigned long t0 = millis();
+    while (millis() - t0 < 1500) pollEncoder();
+    digitalWrite(pins[i], LOW);
+    digitalWrite(EN_PIN, LOW);
+    delay(300);
+  }
+  motorsOff();
+  lcdLine(0, "Pin scan done");
+  lcdLine(1, "");
+  delay(1200);
+}
+
+// Encoder test (DOWN in idle): spin a wheel by hand, or LEFT/RIGHT to run a motor. SELECT exits.
+void encoderTest() {
+  char buf[17];
+  unsigned long t = 0;
+  encCount = 0; encCount2 = 0;
+  while (true) {
+    pollEncoder();
+    if (millis() - t > 150) {
+      t = millis();
+      snprintf(buf, sizeof(buf), "P:%d%d L/R=motor", digitalRead(ENC_PIN), digitalRead(ENC2_PIN));
+      lcdLine(0, buf);
+      snprintf(buf, sizeof(buf), "E1:%lu E2:%lu", encCount, encCount2);
+      lcdLine(1, buf);
+    }
+    Btn b = getPress();
+    if (b == SELECT) return;
+    if (b == LEFT)  { lcdLine(0, "Test LEFT motor");  testMotor(true);  encCount = 0; encCount2 = 0; }
+    if (b == RIGHT) { lcdLine(0, "Test RIGHT motor"); testMotor(false); encCount = 0; encCount2 = 0; }
+    if (b == DOWN)  { pinTest(); encCount = 0; encCount2 = 0; }        // map which pin moves which wheel
+    if (b == UP)    {                                   // REVERSE test: left side back 1 s, then right side back 1 s
+      lcdLine(0, "LEFT BACK (IN2)");  testMotor(true, true);
+      lcdLine(0, "RIGHT BACK (IN4)"); testMotor(false, true);
+      encCount = 0; encCount2 = 0;
+    }
+  }
+}
+
+// ---------- sensors ----------
+int readSensor(int pin) {
+  analogRead(pin);                  // discard first read (ADC settling)
+  return analogRead(pin);
+}
+
+int avgRead(int pin) {
+  long s = 0;
+  analogRead(pin);
+  for (int i = 0; i < 20; i++) { s += analogRead(pin); delay(3); }
+  return s / 20;
+}
+
+// One sensor: darkness, how fast it is changing, and a look-ahead prediction.
+// Index 0 = left sensor, 1 = right sensor.
+float sN[2]     = {0, 0};     // darkness 0..1
+float sSlope[2] = {0, 0};     // darkness change per ms (smoothed)
+float sPred[2]  = {0, 0};     // n + slope * LEAD_MS, clamped
+float sRefN[2]  = {0, 0};
+unsigned long sRefT[2] = {0, 0};
+bool  sBlack[2] = {false, false};
+
+float clamp01(float x) { return x < 0 ? 0 : (x > 1 ? 1 : x); }
+
+float norm(int v, int w, int b) {
+  return clamp01((float)(v - w) / (float)(b - w));   // works whichever way black reads
+}
+
+void primeSensor(int i, int pin, int w, int b) {
+  sN[i] = norm(readSensor(pin), w, b);
+  sSlope[i] = 0; sPred[i] = sN[i]; sRefN[i] = sN[i]; sRefT[i] = micros();
+  sBlack[i] = sN[i] > ON_LVL;
+}
+
+void senseUpdate(int i, int pin, int w, int b, unsigned long nowUs) {
+  sN[i] = norm(readSensor(pin), w, b);
+  unsigned long dt = nowUs - sRefT[i];
+  if (dt >= SLOPE_US) {
+    float raw = (sN[i] - sRefN[i]) / (dt / 1000.0);
+    sSlope[i] = 0.5 * sSlope[i] + 0.5 * raw;     // light smoothing
+    sRefN[i] = sN[i]; sRefT[i] = nowUs;
+  }
+  float lead = sSlope[i] * LEAD_MS;
+  if (fabs(lead) < 0.06) lead = 0;               // ignore noise-sized slopes
+  sPred[i] = clamp01(sN[i] + lead);
+  if (sPred[i] > ON_LVL) sBlack[i] = true;
+  else if (sPred[i] < OFF_LVL) sBlack[i] = false;
+}
+
+bool calibrate() {
+  char buf[17];
+  lcdLine(0, "Both on WHITE");
+  lcdLine(1, "press SELECT");
+  waitSelect();
+  int aL = avgRead(SENS_L), aR = avgRead(SENS_R);
+
+  lcdLine(0, "Both on BLACK");
+  lcdLine(1, "press SELECT");
+  waitSelect();
+  int kL = avgRead(SENS_L), kR = avgRead(SENS_R);
+
+  wL = aL; bL = kL; wR = aR; bR = kR;
+  bool okL = abs(bL - wL) >= MIN_DIFF;
+  bool okR = abs(bR - wR) >= MIN_DIFF;
+
+  snprintf(buf, sizeof(buf), "L %d/%d %s", wL, bL, okL ? "ok" : "BAD");
+  lcdLine(0, buf);
+  snprintf(buf, sizeof(buf), "R %d/%d %s", wR, bR, okR ? "ok" : "BAD");
+  lcdLine(1, buf);
+  delay(2500);
+  calibrated = okL && okR;
+  return calibrated;
+}
+
+// Wait (with a timeout) until the keypad reads "no button", so a false SELECT at boot is never accepted.
+void bootGuard() {
+  unsigned long t0 = millis();
+  while (millis() - t0 < BOOT_RELEASE_TIMEOUT_MS) {
+    if (readBtn() == NONE) break;
+    delay(10);
+  }
+  unsigned long stable = millis();
+  while (millis() - stable < 100) {
+    if (readBtn() != NONE) stable = millis();
+    if (millis() - t0 > BOOT_RELEASE_TIMEOUT_MS) break;
+  }
+}
+
+// ---------- setup ----------
+void setup() {
+#if defined(__AVR__)
+  UCSR0B = 0;                                // release D0/D1 from the USB serial hardware (IN2 is on D1)
+#endif
+  // motor pins first, as outputs driven LOW, before anything else can run
+  pinMode(EN_PIN, OUTPUT); digitalWrite(EN_PIN, LOW);
+  pinMode(IN1, OUTPUT); digitalWrite(IN1, LOW);
+  pinMode(IN2, OUTPUT); digitalWrite(IN2, LOW);
+  pinMode(IN3, OUTPUT); digitalWrite(IN3, LOW);
+  pinMode(IN4, OUTPUT); digitalWrite(IN4, LOW);
+#if defined(__AVR__)
+  ADCSRA = (ADCSRA & ~0x07) | 0x04;          // ADC clock /16: a read takes ~16 us instead of ~110 us
+#endif
+  pinMode(SENS_L, INPUT);
+  pinMode(SENS_R, INPUT);
+  motorsOff();
+  lcd.begin(16, 2);
+  lcd.clear();
+  pinMode(ENC_PIN, INPUT_PULLUP);            // after the LCD is initialised, D7 becomes the encoder input
+  lastEncState = digitalRead(ENC_PIN);
+  pinMode(ENC2_PIN, INPUT_PULLUP);           // second encoder
+  lastEncState2 = digitalRead(ENC2_PIN);
+  bootGuard();
+  state = IDLE;
+  motorsOff();
+}
+
+unsigned long startMs, lastMs, whiteSince, turnSince, lastLcd, lastKey, brakeUntil;
+unsigned long lastCount, encTotal;
+unsigned long lastCount2, encTotal2;
+float distCm, distEnc, distEst;
+bool encAlive = false;
+int lastDir = 1;                    // 1 = line last seen on right, -1 = left
+int turnDir = 0;                    // -1 left, 1 right, 0 none
+int brakeDir = 0;
+int searchFirst = 1;
+bool wasPivot = false;              // last action was a hard pivot
+bool lostAfterPivot = false;
+bool wasCentred = false;            // last state was both-black
+bool lostFromCentre = false;        // line vanished straight from both-black = a corner
+bool offTrack = false;
+
+// Task I state
+bool taskStopping = false;          // standing still for TASK_STOP_MS
+bool taskStopDone = false;          // the stop has already happened
+unsigned long taskStopStart = 0;
+unsigned long bothBlackSince = 0;   // when both sensors first saw black (0 = not both black)
+
+void startRace() {
+  char buf[17];
+  if (!calibrated) {
+    if (!calibrate()) return;       // bad calibration: back to idle
+  }
+  for (int i = 3; i >= 1; i--) {
+    lcdLine(0, "Get ready...");
+    snprintf(buf, sizeof(buf), "%d", i);
+    lcdLine(1, buf);
+    delay(1000);
+  }
+  startMs = lastMs = millis();
+  whiteSince = 0; turnSince = 0; turnDir = 0; lastLcd = 0; lastKey = 0;
+  brakeUntil = 0; wasPivot = false; lostAfterPivot = false; wasCentred = false; lostFromCentre = false;
+  taskStopping = false; taskStopDone = false; bothBlackSince = 0;
+  distCm = 0; distEnc = 0; distEst = 0; encTotal = 0; encTotal2 = 0; encAlive = false;
+  pollEncoder();
+  lastCount = readEnc();
+  lastCount2 = readEnc2();
+  offTrack = false;
+  primeSensor(0, SENS_L, wL, bL);
+  primeSensor(1, SENS_R, wR, bR);
+  state = RUN;
+}
+
+void finishRace(const char* title, unsigned long elapsed) {
+  motorsOff();
+  state = DONE;
+  char buf[17];
+  lcdLine(0, title);
+  snprintf(buf, sizeof(buf), "%lus %s%dcm", elapsed / 1000, encAlive ? "" : "~", (int)distCm);
+  lcdLine(1, buf);
+}
+
+// ---------- loop ----------
+void loop() {
+  pollEncoder();                                   // check both encoders on every pass
+
+  // ===== RUN first so nothing slows the control loop =====
+  if (state == RUN) {
+    unsigned long now = millis();
+    unsigned long nowUs = micros();
+    unsigned long elapsed = now - startMs;
+
+    if (now - lastKey >= 20) {                 // SELECT stops the car
+      lastKey = now;
+      int k = analogRead(KEYS);
+      if (k >= 600 && k < 800) {
+        motorsOff(); state = IDLE; lastLcd = 0; delay(300); return;
+      }
+    }
+
+    // ---- distance: real encoder pulses if they arrive, otherwise a speed x time estimate ----
+    unsigned long dt = now - lastMs;
+    lastMs = now;
+    float dirSum = leftSpd + rightSpd;                       // + forward, - reverse, 0 = spinning
+    distEst += dirSum / 2.0 * CM_PER_SEC * (dt / 1000.0);
+
+    unsigned long c = readEnc(), c2 = readEnc2();
+    unsigned long d1 = c - lastCount, d2 = c2 - lastCount2;
+    lastCount = c; lastCount2 = c2;
+    if (d1 || d2) {
+      encTotal += d1; encTotal2 += d2;
+      bool e1 = (encTotal >= 3), e2 = (encTotal2 >= 3);
+      // both encoders working = average of the two wheels; otherwise use whichever one works
+      float dp = (e1 && e2) ? (d1 + d2) / 2.0 : (e2 ? (float)d2 : (float)d1);
+      if (dirSum > 0.05) distEnc += dp * CM_PER_PULSE;   // forward only; pivots/brakes add nothing
+    }
+    encAlive = (encTotal >= 3) || (encTotal2 >= 3);
+    distCm = encAlive ? distEnc : distEst;
+
+    if (elapsed >= RACE_MS) { finishRace("Time up!", elapsed); return; }
+
+    // ---- Task I: after TASK_STOP_CM, stop for TASK_STOP_MS showing time + distance, then carry on ----
+    if (!taskStopDone && !taskStopping && distCm >= TASK_STOP_CM) {
+      taskStopping = true; taskStopStart = now; lastLcd = 0;
+      motorsOff();
+    }
+    if (taskStopping) {
+      motorsOff();
+      if (now - taskStopStart >= TASK_STOP_MS) {
+        // stop finished: reset the steering state and follow the line again
+        taskStopping = false; taskStopDone = true; bothBlackSince = 0;
+        whiteSince = 0; turnSince = 0; turnDir = 0; brakeUntil = 0;
+        wasPivot = false; lostAfterPivot = false;
+        primeSensor(0, SENS_L, wL, bL);
+        primeSensor(1, SENS_R, wR, bR);
+      } else {
+        if (now - lastLcd > 200) {
+          lastLcd = now;
+          char sb[17];
+          snprintf(sb, sizeof(sb), "STOP T:%lu.%lus", elapsed / 1000, (elapsed % 1000) / 100);
+          lcdLine(0, sb);
+          int left = (int)((TASK_STOP_MS - (now - taskStopStart) + 999) / 1000);
+          snprintf(sb, sizeof(sb), "D:%s%dcm wait %ds", encAlive ? "" : "~", (int)distCm, left);
+          lcdLine(1, sb);
+        }
+        return;
+      }
+    }
+
+    // ---- line following (your working logic) ----
+    senseUpdate(0, SENS_L, wL, bL, nowUs);
+    senseUpdate(1, SENS_R, wR, bR, nowUs);
+    bool L = sBlack[0], R = sBlack[1];
+
+    // ---- stop if both sensors stay on black for BOTH_BLACK_MS ----
+    if (STOP_ON_BOTH_BLACK && L && R) {
+      if (bothBlackSince == 0) bothBlackSince = now;
+      else if (now - bothBlackSince >= BOTH_BLACK_MS) {
+        finishRace("Black line stop", elapsed);     // motors off, shows time + distance, SELECT = back to idle
+        return;
+      }
+    } else {
+      bothBlackSince = 0;
+    }
+
+    curPct = SPEED_PCT;
+
+    if (L != R) {
+      // ---- one sensor on the line: steer toward it ----
+      int dir = L ? -1 : 1;
+      float err = L ? (sPred[0] - sPred[1]) : (sPred[1] - sPred[0]);   // 0..1, how far the line is off-centre
+      if (turnDir != dir) { turnDir = dir; turnSince = now; }
+      bool hard = HARD_TURN && (err >= HARD_ERR || (now - turnSince) >= SOFT_MS);
+      if (hard) { curPct = TURN_PCT; pivot(dir); }
+      else      { arc(dir); }
+      lastDir = dir; wasPivot = hard; wasCentred = false;
+      whiteSince = 0; offTrack = false;
+
+    } else if (L && R) {
+      // ---- both black: centred ----
+      turnDir = 0; wasCentred = true;
+      if (wasPivot) {                          // just stopped spinning: brief counter-spin cancels overshoot
+        brakeUntil = now + BRAKE_MS;
+        brakeDir = -lastDir;
+        wasPivot = false;
+      }
+      if (now < brakeUntil) { curPct = TURN_PCT; pivot(brakeDir, false); }
+      else                  { drive(1, 1); }
+      whiteSince = 0; offTrack = false;
+
+    } else {
+      // ---- both white: the line is between the sensors -> drive straight. Only search if no black for a while ----
+      turnDir = 0; wasPivot = false;
+      if (whiteSince == 0) {
+        whiteSince = now;
+        searchFirst = lastDir;                 // the line was last seen on this side
+      }
+      unsigned long lost = now - whiteSince;
+
+      if (lost < GAP_MS) {
+        drive(1, 1);                           // normal: line is between the sensors, keep going
+      } else if (lost < SEARCH_MS || !STOP_WHEN_OFF_TRACK) {
+        unsigned long t = lost - GAP_MS;       // really lost: sweep left/right, wider each time
+        int dir = searchFirst;
+        unsigned long segLen = SWEEP_MS;
+        while (t >= segLen) { t -= segLen; dir = -dir; if (segLen < 1000) segLen *= 2; }
+        curPct = TURN_PCT; pivot(dir);
+      } else {
+        motorsOff();                           // no black line for SEARCH_MS: stop
+        offTrack = true;
+      }
+    }
+
+    updatePWM();
+
+    if (now - lastLcd > 400) {
+      lastLcd = now;
+      char buf[20];
+      if (offTrack) {
+        // line ended / lost: show the final time and distance
+        snprintf(buf, sizeof(buf), "END T:%lu.%lus", elapsed / 1000, (elapsed % 1000) / 100);
+        lcdLine(0, buf);
+        snprintf(buf, sizeof(buf), "D:%s%dcm", encAlive ? "" : "~", (int)distCm);
+        lcdLine(1, buf);
+      } else {
+        int secLeft = (RACE_MS - elapsed + 999) / 1000;
+        snprintf(buf, sizeof(buf), "Time left: %ds", secLeft);
+        lcdLine(0, buf);
+        snprintf(buf, sizeof(buf), "L:%c R:%c D:%s%dcm", L ? 'B' : 'W', R ? 'B' : 'W',
+                 encAlive ? "" : "~", (int)distCm);
+        lcdLine(1, buf);
+      }
+    }
+    return;
+  }
+
+  Btn b = getPress();
+  char buf[17];
+
+  // ===== IDLE =====
+  if (state == IDLE) {
+    motorsOff();
+    if (b == SELECT) { startRace(); return; }
+    if (b == UP)    { calibrate(); lastLcd = 0; return; }
+    if (b == DOWN)  { encoderTest(); lastLcd = 0; return; }
+    if (b == LEFT)  { spinTest(-1); lastLcd = 0; }
+    if (b == RIGHT) { spinTest(1);  lastLcd = 0; }
+
+    if (millis() - lastLcd > 300) {
+      lastLcd = millis();
+      lcdLine(0, calibrated ? "UP=cal SEL=start" : "SEL=cal+start");
+      snprintf(buf, sizeof(buf), "L:%-4d R:%-4d", readSensor(SENS_L), readSensor(SENS_R));
+      lcdLine(1, buf);
+    }
+    return;
+  }
+
+  // ===== DONE =====
+  if (state == DONE) {
+    motorsOff();
+    if (b == SELECT) { state = IDLE; lastLcd = 0; }
+    return;
+  }
+}
